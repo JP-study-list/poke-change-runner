@@ -1,0 +1,145 @@
+name: Sync Upstream
+
+# 一週兩次取出私人的 poke-change，跑 tools/sync.mjs，結果分三種：
+#   none    沒變 → 什麼都不做
+#   auto    檢查全過、沒有需要人看的變動 → 直接推上 main（Cloudflare Pages 跟著部署）
+#   review  需要人看 → 推到 sync/review 分支、開（或更新）PR
+# 判準寫在私人 repo 的 tools/sync.mjs 開頭。
+#
+# ⚠️ 這是公開 repo：這支檔案與 Actions 紀錄任何人都看得到。
+# sync.mjs 的 stdout 只印統計行，細節只寫進私人 repo 的 PR 內文。
+# 改這支時不要在註解或輸出裡寫資料從哪裡抓、怎麼抓。
+#
+# 2026-09-26 從 poke-change 搬過來（它轉私人了，私人 repo 跑 Actions 會燒每月額度）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "背卡的卡片內頁整批重抓（平常只抓新卡，週一那次自動整批）"
+        type: boolean
+        default: false
+      events:
+        description: "活動清單也重抓（排程每次都會抓）"
+        type: boolean
+        default: false
+  schedule:
+    # 一週兩次：UTC 週一、週四 20:43 ＝ 台灣週二、週五 04:43。避開 UTC 午夜（CLAUDE.md §6）。
+    # 2026-09-26 從每天改成一週兩次（使用者要求）：搬到 Cloudflare 後每次自動上線都算一次建置，
+    # 免費方案一個月 500 次，每天跑最多 30 次太多。代價是新卡、新條目最多晚三四天出現。
+    - cron: "43 20 * * 1,4"
+
+# 取出、推送與開 PR 都走 POKE_PAT（要能讀寫私人的 poke-change），內建權杖一項權限都不需要。
+permissions: {}
+
+# 推同一個 repo 的 main，撞車時沒有任何警訊。
+# ⚠️ `cancel-in-progress` 不可改成 true：後到的會把正在跑的砍掉，被砍的那一輪
+# 什麼都寫不出來，而且 cancelled 是灰色的、不會通知。
+concurrency:
+  group: poke-change-push
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # 平常約 30 秒；週一那次整批重抓，約 5 分鐘。
+    # ⚠️ job 逾時是灰色的 cancelled、不會通知，所以真正負責「變紅」的是
+    # 底下同步那一步自己的 timeout-minutes，刻意比這個短一截。
+    timeout-minutes: 40
+    steps:
+      - name: 取出資料 repo
+        uses: actions/checkout@v4
+        with:
+          repository: JP-study-list/poke-change
+          token: ${{ secrets.POKE_PAT }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # ⚠️ 還原與儲存拆成兩步，儲存那步 `if: always()`：合在一起的 actions/cache
+      # 只在整個 job 成功時才存，而任何一支腳本失敗 job 就是紅的。
+      - name: 還原快取
+        uses: actions/cache/restore@v4
+        with:
+          path: tools/.cache/bg/dittobase.json
+          key: bgcache-${{ github.run_id }}
+          restore-keys: bgcache-
+
+      - name: 同步（只印統計行）
+        id: sync
+        timeout-minutes: 30
+        run: |
+          set +e
+          FLAGS=""
+          # 週一（UTC）那次整批重抓，其餘只抓新的
+          if [ "${{ inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "1" ]; then
+            FLAGS="--full"
+          fi
+          # 活動：排程每次都抓（排程本身就是一週兩次）；手動觸發時看勾選
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.events }}" = "true" ]; then
+            FLAGS="$FLAGS --events"
+          fi
+          node tools/sync.mjs $FLAGS
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+
+      # key 每次不同 → 每次都存新的一份，下次 restore-keys 取最近那份
+      - name: 儲存快取
+        if: always() && hashFiles('tools/.cache/bg/dittobase.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: tools/.cache/bg/dittobase.json
+          key: bgcache-${{ github.run_id }}
+
+      - name: 名單沒增減：直接推上 main
+        if: steps.sync.outputs.result == 'auto'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # 逐項指定（sync-files.txt），不用 git add -A：repo 根目錄就是網站根目錄
+          xargs -a tools/.cache/sync-files.txt git add --
+          git commit -m "chore: 同步上游資料（${{ steps.sync.outputs.date }}）"
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "已推上 main（第 $i 次嘗試）"
+              exit 0
+            fi
+            git pull --rebase origin main || { echo "rebase 失敗"; exit 1; }
+          done
+          exit 1
+
+      - name: 名單有增減：更新 sync/review 分支與 PR
+        if: steps.sync.outputs.result == 'review'
+        env:
+          GH_TOKEN: ${{ secrets.POKE_PAT }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git switch -c sync/review
+          xargs -a tools/.cache/sync-files.txt git add --
+          if git diff --cached --quiet; then
+            # 只動到清單以外的檔時會走到這裡：那些檔不會被加進來，也就沒東西可以開 PR
+            echo "沒有可以 commit 的產出（動到的都是清單以外的檔），本機跑 node tools/sync.mjs 查原因"
+            exit 1
+          fi
+          git commit -m "chore: 同步上游資料，名單有增減（${{ steps.sync.outputs.date }}）"
+          # 固定一條機器人專用的分支、每次強推：PR 永遠只有一張，內容是最新這一次的結果。
+          # 不收的東西要擋在產生端（HIDDEN_FORMS 之類），光關 PR 明天會再開一張。
+          git push --force origin sync/review
+          REPO=JP-study-list/poke-change
+          PR=$(gh pr list --repo "$REPO" --head sync/review --state open --json number --jq '.[0].number')
+          if [ -n "$PR" ]; then
+            gh pr edit "$PR" --repo "$REPO" --body-file tools/.cache/sync-summary.md
+            echo "已更新 PR #$PR"
+          else
+            gh pr create --repo "$REPO" --base main --head sync/review \
+              --title "同步上游資料：名單有增減，要人看" \
+              --body-file tools/.cache/sync-summary.md
+          fi
+
+      - name: 有腳本失敗就讓這次執行標紅
+        if: always() && steps.sync.outputs.code != '0'
+        run: |
+          echo "結束碼 ${{ steps.sync.outputs.code }}。哪一支失敗看上面的 [sync] 行，"
+          echo "本機跑 node tools/sync.mjs 看得到完整錯誤（tools/.cache/sync-run.log）。"
+          exit 1
