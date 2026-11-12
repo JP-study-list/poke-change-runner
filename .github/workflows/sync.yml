@@ -2,8 +2,8 @@ name: Sync Upstream
 
 # 一週兩次取出私人的 poke-change，跑 tools/sync.mjs，結果分三種：
 #   none    沒變 → 什麼都不做
-#   auto    檢查全過、沒有需要人看的變動 → 直接推上 main（Cloudflare Pages 跟著部署）
-#   review  需要人看 → 推到 sync/review 分支、開（或更新）PR
+#   auto    檢查全過、沒有東西變少 → 直接推上 main（Cloudflare Pages 跟著部署），多了什麼寫在 commit 訊息
+#   review  有東西變少或檢查沒過，需要人看 → 推到 sync/review 分支、開（或更新）PR
 # 判準寫在私人 repo 的 tools/sync.mjs 開頭。
 #
 # ⚠️ 這是公開 repo：這支檔案與 Actions 紀錄任何人都看得到。
@@ -27,7 +27,14 @@ on:
     # 一週兩次：UTC 週一、週四 20:43 ＝ 台灣週二、週五 04:43。避開 UTC 午夜（CLAUDE.md §6）。
     # 2026-09-26 從每天改成一週兩次（使用者要求）：搬到 Cloudflare 後每次自動上線都算一次建置，
     # 免費方案一個月 500 次，每天跑最多 30 次太多。代價是新卡、新條目最多晚三四天出現。
-    - cron: "43 20 * * 1,4"
+    # 拆成兩條是為了分辨「哪一次要整批重抓」（看底下 FULL_CRON）：排程常常晚好幾個小時才真的跑，
+    # 用跑的當下是星期幾來判斷會落空（2026-11-12 發現整批重抓幾乎沒跑過）。
+    - cron: "43 20 * * 1"
+    - cron: "43 20 * * 4"
+
+env:
+  # 觸發這一次的排程是這一條，就整批重抓。⚠️ 要跟上面第一條 cron 一字不差
+  FULL_CRON: "43 20 * * 1"
 
 # 取出、推送與開 PR 都走 POKE_PAT（要能讀寫私人的 poke-change），內建權杖一項權限都不需要。
 permissions: {}
@@ -72,8 +79,8 @@ jobs:
         run: |
           set +e
           FLAGS=""
-          # 週一（UTC）那次整批重抓，其餘只抓新的
-          if [ "${{ inputs.full }}" = "true" ] || [ "$(date -u +%u)" = "1" ]; then
+          # 週一那條排程整批重抓，其餘只抓新的。看的是哪一條排程觸發的，不是現在星期幾
+          if [ "${{ inputs.full }}" = "true" ] || [ "${{ github.event.schedule }}" = "$FULL_CRON" ]; then
             FLAGS="--full"
           fi
           # 活動：排程每次都抓（排程本身就是一週兩次）；手動觸發時看勾選
@@ -91,14 +98,19 @@ jobs:
           path: tools/.cache/bg/dittobase.json
           key: bgcache-${{ github.run_id }}
 
-      - name: 名單沒增減：直接推上 main
+      - name: 沒有東西變少：直接推上 main
         if: steps.sync.outputs.result == 'auto'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # 逐項指定（sync-files.txt），不用 git add -A：repo 根目錄就是網站根目錄
           xargs -a tools/.cache/sync-files.txt git add --
-          git commit -m "chore: 同步上游資料（${{ steps.sync.outputs.date }}）"
+          # 訊息由 sync.mjs 寫好（標題同下面那一行，內文是這次多了什麼）；沒有那個檔就只寫標題
+          if [ -s tools/.cache/sync-commit.txt ]; then
+            git commit -q -F tools/.cache/sync-commit.txt
+          else
+            git commit -q -m "chore: 同步上游資料（${{ steps.sync.outputs.date }}）"
+          fi
           for i in 1 2 3; do
             if git push origin HEAD:main; then
               echo "已推上 main（第 $i 次嘗試）"
@@ -108,7 +120,20 @@ jobs:
           done
           exit 1
 
-      - name: 名單有增減：更新 sync/review 分支與 PR
+      # main 已經是最新的了（這次沒變，或剛剛推上去），還開著的那張 PR 是舊的，留著只會讓人以為還有東西要看
+      - name: 關掉過期的 PR
+        if: steps.sync.outputs.result == 'auto' || (steps.sync.outputs.result == 'none' && steps.sync.outputs.code == '0')
+        env:
+          GH_TOKEN: ${{ secrets.POKE_PAT }}
+        run: |
+          REPO=JP-study-list/poke-change
+          PR=$(gh pr list --repo "$REPO" --head sync/review --state open --json number --jq '.[0].number')
+          if [ -n "$PR" ]; then
+            gh pr close "$PR" --repo "$REPO" --comment "之後的同步已經直接上線，這張過期了，自動關掉。"
+            echo "已關掉 PR #$PR"
+          fi
+
+      - name: 有東西變少或檢查沒過：更新 sync/review 分支與 PR
         if: steps.sync.outputs.result == 'review'
         env:
           GH_TOKEN: ${{ secrets.POKE_PAT }}
@@ -122,7 +147,7 @@ jobs:
             echo "沒有可以 commit 的產出（動到的都是清單以外的檔），本機跑 node tools/sync.mjs 查原因"
             exit 1
           fi
-          git commit -m "chore: 同步上游資料，名單有增減（${{ steps.sync.outputs.date }}）"
+          git commit -m "chore: 同步上游資料，要人看（${{ steps.sync.outputs.date }}）"
           # 固定一條機器人專用的分支、每次強推：PR 永遠只有一張，內容是最新這一次的結果。
           # 不收的東西要擋在產生端（HIDDEN_FORMS 之類），光關 PR 明天會再開一張。
           git push --force origin sync/review
@@ -133,7 +158,7 @@ jobs:
             echo "已更新 PR #$PR"
           else
             gh pr create --repo "$REPO" --base main --head sync/review \
-              --title "同步上游資料：名單有增減，要人看" \
+              --title "同步上游資料：有東西變少或檢查沒過，要人看" \
               --body-file tools/.cache/sync-summary.md
           fi
 
