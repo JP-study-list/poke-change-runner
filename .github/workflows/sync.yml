@@ -76,6 +76,11 @@ jobs:
       - name: 同步（只印統計行）
         id: sync
         timeout-minutes: 30
+        env:
+          # 內建權杖只拿來提高 API 額度：不帶的話以 IP 計、一小時 60 次，
+          # 這裡的機器共用 IP，2026-12-15 起常被回 403。讀的都是公開的東西，
+          # 不需要任何權限，上面的 permissions: {} 不用改。
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set +e
           FLAGS=""
